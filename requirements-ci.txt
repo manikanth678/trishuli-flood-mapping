@@ -1,5 +1,8 @@
 # Minimal pinned subset for the offline test suite and compile/preflight CI job.
-# Versions match requirements.txt exactly. Excludes torch, SNAP, notebooks, and report extras.
+# Versions match requirements.txt exactly. Excludes SNAP, notebooks, torchvision/smp, and report extras.
+# On Linux/Windows CI, install CPU-only torch first so PyPI CUDA wheels are not pulled:
+#   python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1+cpu
+#   python -m pip install -r requirements-ci.txt
 fiona==1.10.1
 geopandas==1.2.0
 networkx==3.7
@@ -10,7 +13,10 @@ pyproj==3.8.0
 pytest==9.1.1
 rasterio==1.5.1
 requests==2.34.2
+rioxarray==0.23.0
 scikit-image==0.26.0
 scipy==1.18.1
 shapely==2.1.2
+torch==2.14.1
+xarray==2026.9.0
 folium==0.20.0

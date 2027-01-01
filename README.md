@@ -50,6 +50,7 @@ git clone https://github.com/manikanth678/trishuli-flood-mapping.git
 cd trishuli-flood-mapping
 py -3.12 -m venv .venv
 .venv\Scripts\activate.bat
+pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1+cpu
 pip install -r requirements-ci.txt
 python -m src.preflight --source pc
 python tools\offline_fixture_demo.py
@@ -63,6 +64,7 @@ git clone https://github.com/manikanth678/trishuli-flood-mapping.git
 cd trishuli-flood-mapping
 python3.12 -m venv .venv
 source .venv/bin/activate
+pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1+cpu
 pip install -r requirements-ci.txt
 python -m src.preflight --source pc
 python tools/offline_fixture_demo.py
