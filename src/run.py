@@ -13,12 +13,16 @@
     (docs/validation_log.md, 2026-10-12), so it is a cross-check only, never the SNAP headline.
 --profile fast skips Sentinel-2, the threshold-sensitivity runs and the AI layer, but keeps the null-calibrated gate.
 
-A run directory that holds another run (different bbox / event / source in run.json, or stale scenes) is refused:
-mixed scenes would silently corrupt the stacks. --clean archives the previous run under runs/<stamp>/ first
+A run directory that holds another run (different bbox / event / source / profile in run.json, or stale scenes) is
+refused: mixed scenes would silently corrupt the stacks. --clean archives the previous run under runs/<stamp>/ first
 (never models/). Every module CLI called below was checked against its argparse."""
 import argparse, json, os, shutil, subprocess, sys, time, zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from src import preflight as preflight_mod
+from src.safety import (SafetyError, atomic_write_json, extract_zip_safely, is_within,
+                        map_archive_entry, validate_relative_parts, validate_zip)
 
 PY = sys.executable
 mod = lambda m, *a: [PY, "-m", m, *map(str, a)]
@@ -28,6 +32,10 @@ CLEAN = [f"{S1}/{s}" for s in REF_SPLITS + ["post", "pc_annotation"]] + [f"{S1}/
          "data/raw/osm", "data/raw/s2", "data/raw/dem", "data/interim", "data/processed", "outputs", "run.json"]  # never 'models'
 OPTIONAL = {"s2_search", "s2_ingest", "s2_detect", "ai_scenes", "situation_map"}
 PC_LABEL = "PC RTC gamma0 (Sentinel-1 RTC, third-party processed from GRD), cross-check only"
+ALLOWED_ARCHIVE_PARTS = {tuple(Path(p).parts) for p in CLEAN}
+KNOWN_STAGES = {"select_s1", "fetch_s1", "unzip_s1", "check_stack", "osm", "dem", "pc_stack", "snap", "grid",
+                "geometry", "hand", "radar_mask", "null_calibration", "detect", "s2_search", "s2_ingest",
+                "s2_detect", "fuse", "sens_masks", "ai_scenes", "damage", "cutoff", "dashboard", "situation_map", "report"}
 
 
 def gpt_found():
@@ -35,60 +43,170 @@ def gpt_found():
 
 
 def preflight(source):
-    need_gb = 40 if source == "snap" else 5
-    if shutil.disk_usage(".").free < need_gb * 1e9: sys.exit(f"less than {need_gb} GB free")
-    if source == "pc":                                   # PC route: no CDSE credentials, no SNAP
-        return
-    miss = [v for v in ("COPERNICUS_USER", "COPERNICUS_PASS") if not os.environ.get(v)]
-    if miss: sys.exit(f"missing environment variables: {miss} (or use --s1-source pc for the no-login route: cross-check only)")
-    if not gpt_found(): sys.exit("SNAP gpt not found (set GPT), or use --s1-source pc")
+    res = preflight_mod.run_preflight(source)
+    if not res["ok"]:
+        failed = [c for c in res["checks"] if c["required"] and not c["ok"]]
+        sys.exit("preflight failed:\n" + "\n".join(f"  {c['name']}: {c['detail']}" for c in failed))
+
+
+def _next_archive_dir() -> Path:
+    runs = Path("runs"); runs.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst = runs / stamp
+    i = 1
+    while dst.exists():
+        dst = runs / f"{stamp}_{i}"; i += 1
+    dst.mkdir(parents=True, exist_ok=False)
+    return dst
 
 
 def archive():
-    dst = Path("runs") / datetime.now().strftime("%Y%m%d_%H%M%S"); dst.mkdir(parents=True, exist_ok=True)
+    dst = _next_archive_dir()
     for p in map(Path, CLEAN):
-        if p.exists(): shutil.move(str(p), str(dst / "__".join(p.parts)))
+        if p.exists():
+            shutil.move(str(p), str(dst / "__".join(p.parts)))
     print("previous run archived to", dst)
     return dst
 
 
+def _validated_restore_entries(src: Path) -> list[tuple[Path, tuple[str, ...]]]:
+    """Validate every archive entry before anything is moved. Reject traversal and unknown paths."""
+    entries = list(src.iterdir())
+    if not entries:
+        raise SafetyError("archive folder is empty")
+    plans = []
+    for f in entries:
+        if f.is_symlink():
+            raise SafetyError(f"symlink is not allowed in an archived run: {f.name!r}")
+        parts = map_archive_entry(f.name, ALLOWED_ARCHIVE_PARTS)
+        if not is_within(src, f):
+            raise SafetyError(f"archive entry escapes archive folder: {f.name!r}")
+        # A directory entry may contain nested files; verify none are symlinks.
+        if f.is_dir():
+            for sub in f.rglob("*"):
+                if sub.is_symlink() or not is_within(src, sub):
+                    raise SafetyError(f"unsafe nested entry in archive: {sub}")
+        plans.append((f, parts))
+    return plans
+
+
 def restore(src):
     src = Path(src)
-    if not src.is_dir(): sys.exit(f"{src} is not an archived run folder")
-    if any(Path(p).exists() for p in CLEAN): archive()
-    for f in src.iterdir():
-        dst = Path(*f.name.split("__")); dst.parent.mkdir(parents=True, exist_ok=True); shutil.move(str(f), str(dst))
+    if not src.is_dir():
+        sys.exit(f"{src} is not an archived run folder")
+    try:
+        plans = _validated_restore_entries(src)
+    except SafetyError as e:
+        sys.exit(f"restore refused: {e}")
+    if any(Path(p).exists() for p in CLEAN):
+        archive()
+    for f, parts in plans:
+        dst = Path(*parts)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(f), str(dst))
     print("restored", src)
 
 
 def refuse_dirty(a):
-    """Refuse a run directory that already holds a different run."""
+    """Refuse a run directory that already holds a different run, including a different profile."""
     p = Path("run.json")
     if not p.exists():
-        if Path(f"{S1}/selection.json").exists() or Path("data/processed/s1_post_VV_30m.tif").exists():
-            if a.from_stage is None: sys.exit("this folder holds data from a run without run.json (e.g. the case study): rerun with --clean")
+        if Path(f"{S1}/selection.json").exists() or Path("data/processed/s1_post_VV_30m.tif").exists() \
+                or Path("data/interim").exists():
+            sys.exit("this folder holds data from a run without run.json (e.g. the case study): rerun with --clean")
         return
-    old = json.loads(p.read_text())
-    same = (old.get("bbox") == a.bbox and old.get("event_date") == a.event_date and old.get("s1_source", "snap") == a.s1_source)
-    if not same: sys.exit(f"dirty run directory: run.json is for bbox {old.get('bbox')} event {old.get('event_date')} "
-                          f"source {old.get('s1_source', 'snap')}: rerun with --clean")
+    try:
+        old = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f"dirty run directory: run.json is unreadable ({e}): rerun with --clean")
+    diffs = []
+    if old.get("bbox") != a.bbox: diffs.append(f"bbox {old.get('bbox')}")
+    if old.get("event_date") != a.event_date: diffs.append(f"event {old.get('event_date')}")
+    if old.get("s1_source", "snap") != a.s1_source: diffs.append(f"source {old.get('s1_source', 'snap')}")
+    if old.get("profile") != a.profile: diffs.append(f"profile {old.get('profile')}")
+    if diffs:
+        sys.exit("dirty run directory: run.json is for " + ", ".join(diffs) + ": rerun with --clean")
 
 
 def check_clean(sel, splits, dates):
     for sp, d in zip(splits, dates):
         want = {p["name"] for p in sel["products"][d]}
+        if not Path(S1, sp).exists():
+            continue
         for f in Path(S1, sp).glob("*"):
-            if f.suffix in (".zip", ".SAFE") and f.name.removesuffix(".zip") not in want: sys.exit(f"stale file {f}: rerun with --clean")
+            if f.suffix in (".zip", ".SAFE") and f.name.removesuffix(".zip") not in want:
+                sys.exit(f"stale file {f}: rerun with --clean")
 
 
-def unzip_s1(splits):
+def _zip_layout(z: Path):
+    """Return (infos, single_top_dir_or_None)."""
+    infos = validate_zip(z)
+    files = [i for i in infos if not i.is_dir()]
+    tops = {PurePosixPath(i.filename).parts[0] for i in files}
+    top = next(iter(tops)) if len(tops) == 1 else None
+    return infos, top
+
+
+def _extracted_ok(z: Path, parent: Path) -> bool:
+    infos, _ = _zip_layout(z)
+    for info in infos:
+        if info.is_dir():
+            continue
+        rel = PurePosixPath(info.filename)
+        target = parent.joinpath(*rel.parts)
+        try:
+            if not is_within(parent, target) or not target.is_file() or target.stat().st_size != info.file_size:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def unzip_s1(splits, s1_root=S1):
+    """Validate, extract atomically and never reuse a partial extraction."""
+    root = Path(s1_root)
     for sp in splits:
-        for z in Path(S1, sp).glob("*.zip"):
-            if not (z.parent / z.stem).exists() and not (z.parent / (z.stem + ".SAFE")).exists(): zipfile.ZipFile(z).extractall(z.parent)
+        for z in sorted((root / sp).glob("*.zip")):
+            try:
+                infos, top = _zip_layout(z)
+            except SafetyError as e:
+                raise SystemExit(f"ZIP rejected for {z.name}: {e}")
+            existing = [z.parent / t for t in (z.stem, z.stem + ".SAFE") if (z.parent / t).exists()]
+            if existing:
+                if not _extracted_ok(z, z.parent):
+                    raise SystemExit(f"incomplete or corrupt extracted SAFE for {z.name}: remove it and rerun")
+                continue
+            pending = z.parent / f".{z.stem}.extract-tmp"
+            if pending.exists(): shutil.rmtree(pending)
+            try:
+                extract_zip_safely(z, pending)
+                for item in sorted(pending.iterdir()):
+                    dst = z.parent / item.name
+                    if not is_within(z.parent, dst):
+                        raise SafetyError(f"extracted entry escapes destination: {item.name}")
+                    if dst.exists():
+                        raise SafetyError(f"extraction would overwrite existing path: {dst}")
+                    shutil.move(str(item), str(dst))
+                pending.rmdir()
+            except SafetyError as e:
+                shutil.rmtree(pending, ignore_errors=True)
+                raise SystemExit(f"ZIP rejected for {z.name}: {e}")
+            if not _extracted_ok(z, z.parent):
+                raise SystemExit(f"extraction incomplete after unpacking {z.name}")
+
+
+def _read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+    except (OSError, json.JSONDecodeError):
+        return default
 
 
 def update_run(**kw):
-    p = Path("run.json"); d = json.loads(p.read_text()) if p.exists() else {}; d.update(kw); p.write_text(json.dumps(d, indent=2))
+    p = Path("run.json"); d = _read_json(p, {})
+    if not isinstance(d, dict): d = {}
+    d.update(kw)
+    atomic_write_json(p, d)
 
 
 def stages(a, sel, epsg, track):
@@ -136,12 +254,35 @@ def main():
     a = ap.parse_args()
     if a.restore: return restore(a.restore)
     if not (a.bbox and a.event_date): ap.error("--bbox and --event-date are required")
+    if a.from_stage and a.from_stage not in KNOWN_STAGES:
+        ap.error(f"unknown --from-stage {a.from_stage!r}; valid stages: {', '.join(sorted(KNOWN_STAGES))}")
+    sel_p = Path(f"{S1}/selection.json")
+    if a.from_stage and a.from_stage != "select_s1" and not sel_p.exists():
+        sys.exit(f"cannot resume from {a.from_stage}: {sel_p} is missing; start with --from-stage select_s1")
     preflight(a.s1_source)
+    if a.from_stage and a.from_stage != "select_s1":
+        try:
+            sel_existing = json.loads(sel_p.read_text(encoding="utf-8"))
+            from src.processing.grid import utm_epsg
+            w, s, e, n = map(float, a.bbox.split(",")); epsg0 = str(utm_epsg((w + e) / 2, (s + n) / 2))
+            tr0 = ("asc" if sel_existing["pass"].upper().startswith("ASC") else "desc") + str(sel_existing["rel_orbit"])
+            planned = [n for n, _ in stages(a, sel_existing, epsg0, tr0)]
+        except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
+            sys.exit(f"cannot validate --from-stage: selection.json is unreadable ({e})")
+        if a.from_stage not in planned:
+            sys.exit(f"--from-stage {a.from_stage!r} is not part of this route/profile; valid stages: {', '.join(['select_s1'] + planned)}")
     if a.clean: archive()
     else: refuse_dirty(a)
-    times, sel_p, t_all = {}, Path(f"{S1}/selection.json"), time.time()
+    times, t_all = {}, time.time()
     tp = Path("outputs/timings.json")
-    if a.from_stage and tp.exists(): times.update({k: v for k, v in json.loads(tp.read_text()).items() if k != "total_s"})
+    if a.from_stage and tp.exists():
+        loaded = _read_json(tp, {})
+        if isinstance(loaded, dict):
+            times.update({k: v for k, v in loaded.items() if k != "total_s"})
+
+    def save_times():
+        Path("outputs").mkdir(exist_ok=True)
+        atomic_write_json(tp, {**times, "total_s": sum(v for k, v in times.items() if k != "total_s")})
 
     def run(name, cmd, optional=False):
         t0 = time.time(); print(f"\n=== {name} ===", flush=True)
@@ -151,37 +292,41 @@ def main():
             else: print("(skipped)")
         except (subprocess.CalledProcessError, OSError, FileNotFoundError) as e:
             times[name] = round(time.time() - t0); save_times()
-            if not optional: sys.exit(f"STAGE FAILED: {name}: {e}\nresume with --from-stage {name}")
+            if not optional:
+                update_run(status="failed", failed_stage=name,
+                           failed_at=datetime.now().isoformat(timespec="seconds"))
+                sys.exit(f"STAGE FAILED: {name}: {e}\nresume with --from-stage {name}")
             print(f"optional stage {name} failed: {e}")
         times[name] = round(time.time() - t0); save_times()
 
-    def save_times():
-        Path("outputs").mkdir(exist_ok=True)
-        tp.write_text(json.dumps({**times, "total_s": sum(v for k, v in times.items() if k != "total_s")}, indent=2))
-
     update_run(name=a.name, bbox=a.bbox, event_date=a.event_date, profile=a.profile, s1_source=a.s1_source,
                s1_source_label=PC_LABEL if a.s1_source == "pc" else "SNAP sigma0 (terrain-corrected), headline route",
-               started=datetime.now().isoformat(timespec="seconds"))
+               started=datetime.now().isoformat(timespec="seconds"), status="running", failed_stage=None)
     if not sel_p.exists() or a.from_stage in (None, "select_s1"):
         run("select_s1", mod("src.fetch.select_s1", "--bbox", a.bbox, "--event-date", a.event_date,
                              "--source", "pc" if a.s1_source == "pc" else "cdse", "--out", sel_p))
-    sel = json.loads(sel_p.read_text()); refs = REF_SPLITS[:len(sel["pre"])]; splits = refs + ["post"]
+    sel = json.loads(sel_p.read_text(encoding="utf-8"))
+    refs = REF_SPLITS[:len(sel["pre"])]; splits = refs + ["post"]
     if a.s1_source == "snap": check_clean(sel, splits, sel["pre"] + [sel["post"]])
     from src.processing.grid import utm_epsg
     w, s, e, n = map(float, a.bbox.split(",")); epsg = str(utm_epsg((w + e) / 2, (s + n) / 2))
     track = ("asc" if sel["pass"].upper().startswith("ASC") else "desc") + str(sel["rel_orbit"])
     update_run(epsg=epsg, track=track, pre_dates=sel["pre"], post_date=sel["post"], ref_splits=refs,
                calibrated_possible=len(refs) >= 3)
+    planned = [n for n, _ in stages(a, sel, epsg, track)]
+    if a.from_stage and a.from_stage not in ["select_s1"] + planned:
+        sys.exit(f"--from-stage {a.from_stage!r} is not part of this route/profile; valid stages: {', '.join(['select_s1'] + planned)}")
     started = a.from_stage in (None, "select_s1")
     for name, cmd in stages(a, sel, epsg, track):
         started = started or name == a.from_stage
         if not started: continue
         run(name, cmd, name in OPTIONAL)
-        if name == "osm": update_run(osm_snapshot=json.loads(Path("data/raw/osm/manifest.json").read_text())["snapshot"])
+        if name == "osm": update_run(osm_snapshot=json.loads(Path("data/raw/osm/manifest.json").read_text(encoding="utf-8"))["snapshot"])
         if name == "detect":
-            d = json.loads(Path(f"outputs/diagnostics/detect_{track}.json").read_text())
+            d = json.loads(Path(f"outputs/diagnostics/detect_{track}.json").read_text(encoding="utf-8"))
             update_run(detect_status=d["status"], calibrated=d["calibrated"])
-    update_run(finished=datetime.now().isoformat(timespec="seconds"), wall_s=round(time.time() - t_all))
+    update_run(finished=datetime.now().isoformat(timespec="seconds"), wall_s=round(time.time() - t_all),
+               status="completed")
     print(json.dumps(times, indent=2))
 
 

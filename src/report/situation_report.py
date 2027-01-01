@@ -120,14 +120,25 @@ try:
     cut_set = [x for x in setl if x["hospital"]["status"] == "cut_off"]
     causes = Counter((x["first_break"] or {}).get("cause", "unknown") for x in cut_set)
     fr = [x["route_assessed_frac"] for x in cut_set if x.get("route_assessed_frac") is not None]
-    cut_detail = ((f"All {len(cut_set)} first breaks: " if len(cut_set) > 1 else "The one first break: ") + ", ".join(f"{n} {c}" for c, n in causes.most_common()) +
+    cut_detail = ((f"All {len(cut_set)} first breaks: " if len(cut_set) > 1 else "The one first break: ") + ", ".join(f"{n} {T.cause_label(c)}" for c, n in causes.most_common()) +
                   (f"; the detector observed {min(fr):.0%}–{max(fr):.0%} of each cut-off route." if fr else ".")) if cut_set else \
                  ""                                              # Step 11: zero-count sentences are omitted
     no_path = cut.get("hospital_no_pre_flood_path", 0)
-    range_txt = ("Range = 3 thresholds × mask ±1 px × bridges fail/survive." if (rr or areas) else
-                 "Scenario ranges are n/a: the threshold-sensitivity runs were skipped (--profile fast).")
+    range_txt = T.range_axes_text(cutj, bool(rr or areas))
     km_rng = (span(rr, 'motorable_road_km', '{:.1f}') + ' km') if rr else 'n/a'
     plural_assess = T.plural(cut['total_settlements'] - no_path, 'settlement')
+    reach_txt = ""
+    if "hospital_reachable_route_full" in cut:
+        reach_n = cut.get("hospital_reachable", 0)
+        full_n, unconf = cut["hospital_reachable_route_full"], cut.get("hospital_reachable_unconfirmed", 0)
+        if unconf:
+            reach_txt = (f" {reach_n} settlements keep a hospital path in the base scenario with no detected blockage, but only "
+                         f"{full_n} have the whole pre-flood route observed; {unconf} have unobserved route sections and are not "
+                         "confirmed reachable.")
+        else:
+            reach_txt = f" {reach_n} settlements keep a hospital path in the base scenario with the whole route observed."
+    seg_note = (f"{rb['motorable_roads']} motorable segments" if "motorable_roads" in rb else
+                f"{rb['roads']} road segments (motorable count not recorded in this output)")
 
     # --- AI line (optional): Bolivia quoted with its chip CI; seeds if present --------------------------------
     ai_sentence = ""
@@ -236,13 +247,13 @@ try:
 | Buildings overlapping the mask | {b['overlap']:,} ({b['overlap_flood']:,} flood-like class, {b['overlap_debris']:,} other surface change) of {b['total']:,} | {span(rr, 'buildings_overlap')} |
 | Buildings within 30 m | {b['within_30m']:,} | {span(rr, 'buildings_within_30m')} |
 | Buildings with unknown status | {unknown:,} ({unk_pct:.0f}%) | n/a |
-| Motorable road in mask | {rb['motorable_road_km']:.1f} km ({rb['roads']} segments) | {km_rng} |
+| Motorable road in mask | {rb['motorable_road_km']:.1f} km ({seg_note}) | {km_rng} |
 | Bridges exposed (not failed) | {rb['bridges']} of {imp['total_bridges']} | {span(rr, 'bridges_exposed')} |
 | Settlements cut off (no path to a hospital) | {cut_n} of {cut['total_settlements']} | {span(rngc, 'hospital_cut_off')} |
 | Settlements degraded (≥2× and ≥2 km longer) | {deg_n} | {span(rngc, 'hospital_degraded')} |
 | Settlements not assessed (no pre-flood route) | {no_path} | n/a |
 
-{range_txt}{(' ' + cut_detail) if cut_detail else ''} Cut-off covers only the {plural_assess} with a pre-flood route; {cut.get('hospitals_snapped', '?')} of {cut.get('hospitals_total', '?')} hospitals were snapped to the road network."""))
+{range_txt}{(' ' + cut_detail) if cut_detail else ''}{reach_txt} Cut-off covers only the {plural_assess} with a pre-flood route; {cut.get('hospitals_snapped', '?')} of {cut.get('hospitals_total', '?')} hospitals were snapped to the road network."""))
     if ems_block: sec.append((f"Validation against Copernicus EMS (EMSR927)", ems_block))
     else: sec.append(("Validation", "_No Copernicus EMS products for this area in data/external: section skipped._"))
     sec.append(("Limitations", "\n".join(f"- {x}" for x in lims)))
@@ -311,6 +322,7 @@ if args.one_page:
            + "Detected change on the valley floor is **not attributed to flooding, not a validated flood extent and not damage**. "
              "Counts below are exposure to that mask." + null_note)
     lim1 = [l for l in lims if not l.startswith(("AI vs Sentinel-2", "EMSR927"))][:4]
+    reach_md = (reach_txt.strip() + "\n\n") if reach_txt else ""
     one = f"""# Situation report: {config.TITLE}
 
 > PRELIMINARY, {datetime.date.today()}, {stamp}
@@ -327,7 +339,7 @@ if args.one_page:
 | Settlements degraded | {deg_n} | {span(rngc, 'hospital_degraded')} |
 | Settlements with no pre-flood route (not assessed) | {no_path} | n/a |
 
-![map](situation_map.png)
+{reach_md}![map](situation_map.png)
 
 **Limitations**
 

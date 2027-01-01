@@ -21,16 +21,22 @@ def buildings(b, g, M):
         f_fl[ov] = shapely.area(shapely.intersection(g[ov], fl)) / area[ov]
         f_db[ov] = shapely.area(shapely.intersection(g[ov], db)) / area[ov]
     tier = np.where(tier == "clear", np.where(domain == "assessed", "clear", domain), tier)
-    cause = np.where(f_fl > 0, np.where(f_fl >= f_db, "flood", "debris"), np.where(f_db > 0, "debris", ""))
+    cause = np.where(f_fl > 0, np.where(f_fl >= f_db, "flood_like", "other_surface_change"),
+                     np.where(f_db > 0, "other_surface_change", ""))
     n, ov = (lambda m: int(np.sum(m))), tier == "overlap"
     summ = {"total": len(g), "assessed": n(domain == "assessed"), "not_assessed": n(domain == "not_assessed"),
             "unobservable": n(domain == "unobservable"), "overlap": n(ov),
-            "overlap_strong": n(ov & ((f_fl + f_db) >= 0.5)), "overlap_flood": n(ov & (cause == "flood")),
-            "overlap_debris": n(ov & (cause == "debris")),
+            "overlap_strong": n(ov & ((f_fl + f_db) >= 0.5)),
+            "overlap_flood_like": n(ov & (cause == "flood_like")),
+            "overlap_other_surface_change": n(ov & (cause == "other_surface_change")),
+            "overlap_flood": n(ov & (cause == "flood_like")),            # legacy key; water-like change, not confirmed flood
+            "overlap_debris": n(ov & (cause == "other_surface_change")), # legacy key; dark/bright surface change, not confirmed debris
             "within_30m": n(np.isin(tier, ("overlap", "near30"))), "within_60m": n(np.isin(tier, ("overlap", "near30", "near60")))}
     hit = np.isin(tier, ("overlap", "near30", "near60"))
     keep = [c for c in ("osm_id", "building", "name") if c in b] + ["geometry"]
-    aff = b.loc[hit, keep].assign(tier=tier[hit], overlap_frac=(f_fl + f_db)[hit].round(3), cause=cause[hit])
+    aff = b.loc[hit, keep].assign(tier=tier[hit], overlap_frac=(f_fl + f_db)[hit].round(3), cause=cause[hit],
+                                  legacy_cause=np.where(cause[hit] == "flood_like", "flood",
+                                                        np.where(cause[hit] == "other_surface_change", "debris", "")))
     return summ, aff
 
 def roads_and_bridges(r, M):
@@ -43,12 +49,16 @@ def roads_and_bridges(r, M):
         idx = tree.query(zone, predicate="intersects"); idx = idx[~tun[idx]]
         L = shapely.length(shapely.intersection(g[idx], zone)); nb = ~br[idx]
         res[f"{int(tol)}m"] = {"roads": int(nb.sum()), "road_km": float(L[nb].sum() / 1000),
+                               "motorable_roads": int((nb & mot[idx]).sum()),
                                "motorable_road_km": float(L[nb & mot[idx]].sum() / 1000), "bridges": int(br[idx].sum())}
         if tol == 0: hit, Lhit = idx, L
     geo = gpd.GeoDataFrame(r.iloc[hit].drop(columns="geometry").assign(affected_m=Lhit.round(1), is_bridge=br[hit]),
                            geometry=shapely.intersection(g[hit], both), crs=r.crs)
-    tot = {"roads_total": int((~br & ~tun).sum()), "bridges_total": int(br.sum()),
-           "road_km_total": float(shapely.length(g[~br & ~tun]).sum() / 1000)}
+    mot_ok = mot & ~br & ~tun
+    tot = {"roads_total": int((~br & ~tun).sum()), "motorable_roads_total": int(mot_ok.sum()),
+           "bridges_total": int(br.sum()),
+           "road_km_total": float(shapely.length(g[~br & ~tun]).sum() / 1000),
+           "motorable_road_km_total": float(shapely.length(g[mot_ok]).sum() / 1000)}
     return res, geo, tot
 
 def read_osm(name, crs):
@@ -77,14 +87,23 @@ def main():
                     "bridges_exposed": s_r["0m"]["bridges"]}
     rng = {k: [min(v[k] for v in sens.values()), max(v[k] for v in sens.values())] for k in next(iter(sens.values()))} if sens else {}
     mf = OSM / "manifest.json"
-    summary = {"total_buildings": bs["total"], "flooded_buildings": bs["overlap_flood"], "debris_buildings": bs["overlap_debris"],
-               "total_roads": rt["roads_total"], "flooded_roads": rs["0m"]["roads"],
-               "total_bridges": rt["bridges_total"], "flooded_bridges": rs["0m"]["bridges"],   # legacy keys kept
+    summary = {"total_buildings": bs["total"],
+               "flooded_buildings": bs["overlap_flood_like"], "debris_buildings": bs["overlap_other_surface_change"],
+               "overlap_buildings_any": bs["overlap"],
+               "overlap_buildings_flood_like": bs["overlap_flood_like"],
+               "overlap_buildings_other_surface_change": bs["overlap_other_surface_change"],
+               "total_roads": rt["roads_total"], "total_motorable_roads": rt["motorable_roads_total"],
+               "flooded_roads": rs["0m"]["roads"], "motorable_roads_in_mask": rs["0m"]["motorable_roads"],
+               "motorable_road_km_in_mask": rs["0m"]["motorable_road_km"],
+               "total_bridges": rt["bridges_total"], "flooded_bridges": rs["0m"]["bridges"],   # legacy keys kept (flooded_* = overlap with detected mask)
                "buildings": bs, "roads_bridges": {"exposure_by_tolerance": rs, **rt},
                "sensitivity": {"scenarios": sens, "range": rng}, "class_raster": a.cls, "morph_px": a.morph,
                "osm_snapshot": json.loads(mf.read_text()).get("snapshot") if mf.exists() else None,
-               "note": "Exposure = footprint/segment overlaps the detected mask. Bridges are exposed, not failed. "
-                       "Only classes 0-3 are assessed; not_assessed / unobservable are UNKNOWN, not clear."}
+               "cause_values": {"flood_like": "water-like backscatter-change class", "other_surface_change": "dark/bright surface-change class"},
+               "note": "Exposure = footprint/segment overlaps the detected mask (flood-like water-like change or other surface change), "
+                       "not confirmed flood damage. Bridges are exposed, not failed. Legacy keys overlap_flood/debris and "
+                       "flooded_* keep their old names but mean water-like/other surface change. Only classes 0-3 are assessed; "
+                       "not_assessed / unobservable are UNKNOWN, not clear."}
     (out / "impact_summary.json").write_text(json.dumps(summary, indent=2)); print(json.dumps(summary, indent=2))
 
 if __name__ == "__main__":

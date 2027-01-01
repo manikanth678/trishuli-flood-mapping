@@ -1,0 +1,16 @@
+# Minimal pinned subset for the offline test suite and compile/preflight CI job.
+# Versions match requirements.txt exactly. Excludes torch, SNAP, notebooks, and report extras.
+fiona==1.10.1
+geopandas==1.2.0
+networkx==3.7
+numpy==2.5.3
+pandas==3.0.6
+pyogrio==0.13.0
+pyproj==3.8.0
+pytest==9.1.1
+rasterio==1.5.1
+requests==2.34.2
+scikit-image==0.26.0
+scipy==1.18.1
+shapely==2.1.2
+folium==0.20.0
