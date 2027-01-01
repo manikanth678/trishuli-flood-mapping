@@ -94,18 +94,33 @@ def headline(det, imp, cutj, cn, ems, s2):
              f"{area.get('surface_dark', 0):.2f} km&sup2; dark change, {area.get('surface_bright', 0):.2f} km&sup2; bright change")
     L.append(f"Buildings overlapping the mask: <b>{b['overlap']:,}</b>{rng('buildings_overlap')} of {b['total']:,} "
              f"&middot; buildings of unknown status (outside the observed floor): <b>{unk:.0%}</b>")
-    L.append(f"Motorable road in mask: {rb['motorable_road_km']:.1f} km{rng('motorable_road_km', '{:.1f}')} &middot; "
+    seg_txt = f" ({rb['motorable_roads']} motorable segments)" if "motorable_roads" in rb else ""
+    L.append(f"Motorable road in mask: {rb['motorable_road_km']:.1f} km{rng('motorable_road_km', '{:.1f}')}{seg_txt} &middot; "
              f"bridges exposed (not failed): {rb['bridges']}{rng('bridges_exposed')}")
     if cut:
         sp = span(rc, "hospital_cut_off")
         tot, nop = cut.get("total_settlements", 0), cut.get("hospital_no_pre_flood_path", 0)
         L.append(f"Settlements with no road path to a hospital: <b>{cut.get('cut_off', 0)}</b>{f' (range {sp})' if sp else ''} of "
                  f"{tot:,}, of {tot - nop:,} assessable" + (f"; {T.plural(nop, 'settlement')} had no pre-flood route (not assessed)" if nop else ""))
-    if rr: L.append("<i>Range = detector thresholds low/base/high" + (" &times; mask &plusmn;1 px &times; bridge policy" if rc else "") + ".</i>")
+        if "hospital_reachable_route_full" in cut and cut.get("hospital_reachable_unconfirmed", 0):
+            L.append(f"Path remains (no detected blockage on the OSM network): {cut.get('hospital_reachable', 0)} settlements, but only "
+                     f"{cut['hospital_reachable_route_full']} have the whole pre-flood route observed; "
+                     f"{cut['hospital_reachable_unconfirmed']} have unobserved route sections and are not confirmed reachable.")
+    if rr:
+        axes = "Range = detector thresholds low/base/high"
+        if rc:
+            b = T.bridge_axis_binding(cutj)
+            if b is False:
+                axes += " &times; mask &plusmn;1 px (the bridges fail/survive axis is non-binding in every scenario)"
+            elif b is True:
+                axes += " &times; mask &plusmn;1 px &times; bridges fail/survive (binding in at least one scenario)"
+            else:
+                axes += " &times; mask &plusmn;1 px &times; bridges fail/survive"
+        L.append(f"<i>{axes}.</i>")
     if cn and cn.get("statement"): L.append(f"<b>{E(cn['statement'])}</b>")
     if s2 and s2.get("status") and s2.get("status") != "change_detected":
         L.append(f"Sentinel-2: {s2.get('floor_clear_post_fraction', 0):.0%} of the floor clear after the event, status {E(s2['status'])}; excluded.")
-    if ems: L.append(E(A.EMS_HOLDINGS) + " EMS data is used for checking only.")
+    if ems: L.append(E(A.EMS + ". " + A.EMS_HOLDINGS) + " EMS data is used for checking only.")
     return L
 
 
@@ -133,6 +148,13 @@ def vendorize(out_html):
         if (vd / rel).exists(): return f'{mo.group(1)}vendor/{rel}{mo.group(3)}'
         missing.append(url); return mo.group(0)
     t = re.sub(r'((?:src|href)=")(https?://[^"]+\.(?:js|css))(")', sub, t)
+    # Accessibility + offline metadata: language, viewport, title (documented, escaped).
+    if "<html" in t and "lang=" not in t.split("<head", 1)[0]:
+        t = t.replace("<html>", '<html lang="en">', 1)
+    if 'name="viewport"' not in t:
+        t = t.replace("<head>", '<head>\n    <meta name="viewport" content="width=device-width, initial-scale=1" />', 1)
+    if "<title>" not in t:
+        t = t.replace("</head>", f"    <title>{E(config.TITLE)}: change and exposure map</title>\n</head>", 1)
     out_html.write_text(t, encoding="utf-8")
     if missing: print("WARNING: not vendored (page needs internet for these; run tools/vendor_assets.py):", *missing, sep="\n  ")
     return missing
@@ -145,12 +167,16 @@ TILE_FALLBACK_JS = """
     var maps = Object.keys(window).filter(function(k){return k.indexOf('map_')===0 && window[k] && window[k].eachLayer;});
     if(!maps.length){ return setTimeout(hook, 200); }
     var map = window[maps[0]], errors = 0, note = document.getElementById('tile-note');
-    map.getContainer().style.background = '#e9eef2';
+    var el = map.getContainer();
+    el.style.background = '#e9eef2';
+    el.setAttribute('role', 'application');
+    el.setAttribute('aria-label', 'Interactive map of detected surface change and exposed roads, bridges and settlements');
+    el.setAttribute('tabindex', '0');
     map.eachLayer(function(l){
       if(l instanceof L.TileLayer && l.options && String(l._url).indexOf('data:') !== 0){
         l.on('tileerror', function(){
           errors += 1;
-          if(errors >= 4 && note){ note.style.display = 'block'; }
+          if(errors >= 2 && note){ note.style.display = 'block'; }
         });
       }
     });
@@ -200,7 +226,7 @@ def build(out="outputs/dashboard/index.html", cls="data/processed/fused_class_30
         if Path(path).exists():
             g = gpd.read_file(path)
             if len(g): folium.GeoJson(g.to_crs(4326)[["geometry"]].to_json(), name=name, style_function=lambda _: style, show=show).add_to(m)
-    geo("outputs/affected_roads.geojson", "Motorable roads in the mask", {"color": "#7a0177", "weight": 3})
+    geo("outputs/affected_roads.geojson", "Road segments in the mask (motorable and other)", {"color": "#7a0177", "weight": 3})
     geo("outputs/affected_bridges.geojson", "Bridges exposed (not failed)", {"color": "#000000", "weight": 5})
     if Path("outputs/affected_buildings.gpkg").exists():
         bl = gpd.read_file("outputs/affected_buildings.gpkg"); bl = bl[bl["tier"] == "overlap"]
@@ -235,13 +261,13 @@ def build(out="outputs/dashboard/index.html", cls="data/processed/fused_class_30
     legend = ("<span style='color:#1f77b4'>&#9632;</span> flood-like (water-like backscatter change) "
               "<span style='color:#e6550d'>&#9632;</span> dark change <span style='color:#d62728'>&#9632;</span> bright change "
               "<span style='color:#5a5a5a'>&#9632;</span> radar-unobservable")
-    panel = (f"<div id='hdr' style='position:fixed;top:10px;left:50px;z-index:9999;background:#fff;padding:8px 12px;border:1px solid #888;"
+    panel = (f"<div id='hdr' role='region' aria-label='Map summary' style='position:fixed;top:10px;left:50px;z-index:9999;background:#fff;padding:8px 12px;border:1px solid #888;"
              f"font:12px/1.35 sans-serif;max-width:430px;max-height:70vh;overflow:auto'>"
              f"<details open><summary><b>Summary</b></summary>"
              f"<b>{E(config.TITLE)}</b><br><i>{E(A.DISCLAIMER)} Exposure to a detected change mask, not a validated flood extent "
              f"and not damage.</i><br>" + "<br>".join(lines) + f"<br>{legend}"
              f"<br><i>Flagged pixels are drawn 2 px wider so they are visible; every number uses the true mask.</i></details>"
-             f"<div id='tile-note' style='display:none;margin-top:4px;color:#a50'>Basemap tiles could not load (offline?): choose "
+             f"<div id='tile-note' role='status' aria-live='polite' style='display:none;margin-top:4px;color:#a50'>Basemap tiles could not load (offline?): choose "
              f"&ldquo;Plain background (offline)&rdquo;. All analysis layers are embedded in this file.</div></div>")
     foot = (f"<div style='position:fixed;bottom:0;left:0;right:0;z-index:9999;background:rgba(255,255,255,.92);font:10px sans-serif;padding:2px 6px'>"
             f"{A.html(with_ems=have_ems)} {E(A.DISCLAIMER)}</div>")

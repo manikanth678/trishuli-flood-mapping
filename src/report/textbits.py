@@ -82,3 +82,46 @@ def scenario_range(imp):
     is not a range, so no range column value and no 'stay inside the ranges' sentence (review item 5)."""
     sens = (imp or {}).get("sensitivity") or {}
     return (sens.get("range") or {}) if len(sens.get("scenarios") or {}) > 1 else {}
+
+
+def bridge_axis_binding(cutj):
+    """True if the bridge fail/survive axis changes any scenario count, False if it never does, None if no scenarios.
+
+    Reads the explicit flag written by cutoff_v2, else derives it from the scenario rows (historical JSON)."""
+    cut = (cutj or {}).get("summary") or {}
+    if isinstance(cut.get("bridge_policy_binding"), bool):
+        return cut["bridge_policy_binding"]
+    sens = (cutj or {}).get("sensitivity") or {}
+    flag = sens.get("bridge_policy_binding")
+    if isinstance(flag, dict) and "binding" in flag:
+        return bool(flag["binding"])
+    rows = sens.get("scenarios") or []
+    by = {}
+    for r in rows:
+        if isinstance(r, dict) and "bridges" in r:
+            by.setdefault((r.get("thr"), r.get("morph")), {})[r["bridges"]] = r
+    if not by:
+        return None
+    for pols in by.values():
+        if "fail" in pols and "survive" in pols:
+            fields = [k for k in pols["fail"] if k not in ("thr", "morph", "bridges")]
+            if any(pols["fail"].get(k) != pols["survive"].get(k) for k in fields):
+                return True
+    return False
+
+
+def range_axes_text(cutj, has_ranges):
+    if not has_ranges:
+        return "Scenario ranges are n/a: the threshold-sensitivity runs were skipped (--profile fast)."
+    b = bridge_axis_binding(cutj)
+    if b is False:
+        return ("Range = 3 thresholds x mask +-1 px; the bridges fail/survive axis is non-binding in every scenario, "
+                "so it contributes no width to the range.")
+    if b is True:
+        return "Range = 3 thresholds x mask +-1 px x bridges fail/survive (bridge axis binding in at least one scenario)."
+    return "Range = 3 thresholds x mask +-1 px x bridges fail/survive."
+
+
+def cause_label(cause):
+    return {"flood_like": "flood-like change", "other_surface_change": "other surface change",
+            "flood": "flood-like change", "debris": "other surface change"}.get(cause, cause or "unknown")

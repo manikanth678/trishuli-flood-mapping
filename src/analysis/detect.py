@@ -3,9 +3,17 @@ import argparse, json
 from pathlib import Path
 import numpy as np, rasterio
 from src.analysis.changelib import *
+from src.analysis import gates
+from src.safety import atomic_write_json
 
 def calibration_flags(cal, gate_thr, floor_km2):
-    alpha_met = bool(cal) and cal.get("null_far_max_at_t_hi", 1.0) <= cal.get("alpha", 0.001)
+    alpha_met = False
+    if isinstance(cal, dict):
+        far, alpha = cal.get("null_far_max_at_t_hi"), cal.get("alpha")
+        try:
+            alpha_met = bool(far is not None and alpha is not None and float(far) <= float(alpha))
+        except (TypeError, ValueError):
+            alpha_met = False
     return {"alpha_met": alpha_met, "calibrated": alpha_met,
             "min_detectable_km2": round(gate_thr * floor_km2, 3) if gate_thr is not None else None}
 
@@ -21,11 +29,21 @@ def main():
     ap.add_argument("--min-patch", type=int, default=8)
     ap.add_argument("--vv-water", type=float, default=-16.0); ap.add_argument("--vh-water", type=float, default=-22.0)
     ap.add_argument("--auto-water", action="store_true"); ap.add_argument("--no-gate", action="store_true")
+    ap.add_argument("--allow-uncalibrated", action="store_true",
+                    help="diagnostic escape hatch: permit detection without valid/passing calibration")
     ap.add_argument("--track-id", default="asc85")
     a = ap.parse_args(); R, refs = a.res, a.ref.split(",")
     MINPX = a.min_patch * (9 if R == 10 else 1)
-    cal = json.load(open(a.calib)) if Path(a.calib).exists() else {}
-    t_hi = a.t_hi or cal.get("t_hi", 3.5); null_far = cal.get("null_far_max_at_t_hi")
+    cal = {}
+    if Path(a.calib).exists():
+        try:
+            loaded = json.loads(Path(a.calib).read_text(encoding="utf-8"))
+            cal = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            cal = {}
+    decision = gates.s1_decision(cal, refs, allow_uncalibrated=a.allow_uncalibrated, no_gate=a.no_gate)
+    t_hi = a.t_hi if a.t_hi is not None else (decision["t_hi"] if decision["t_hi"] is not None else 3.5)
+    null_far = decision["null_far"]
 
     hand, mask, dem = domain(a.proc_dir, R)
     db = {p: [load_db(a.proc_dir, m, p, R, a.smooth) for m in refs] for p in ("VV", "VH")}
@@ -52,13 +70,20 @@ def main():
     bright = hysteresis(floor & (zc > t_hi), floor & (zc > a.t_lo), MINPX) & ~flood & ~dark
 
     seed_frac = float(patch_filter(floor & any_seed(z["VH"], zc, t_hi), MINPX)[floor].mean()) if floor.any() else 0.0
-    gate_thr = max(3 * null_far, 5e-4) if null_far is not None else None   # event must clearly exceed the null
+    gate_thr = decision["gate_threshold"]   # event must clearly exceed the null; None only in explicit diagnostic mode
     gate_pass = a.no_gate or gate_thr is None or seed_frac >= gate_thr
-    status = "change_detected" if (gate_pass and (flood | dark | bright).any()) else "no_significant_change"
+    closed = decision["status"] in ("uncalibrated", "calibration_target_not_met")
+    if closed:
+        status = decision["status"]
+    else:
+        status = "change_detected" if (gate_pass and (flood | dark | bright).any()) else "no_significant_change"
 
     cls = np.full(mask.shape, 255, np.uint8)
-    cls[valid & ~floor] = 253; cls[floor] = 0
-    if status == "change_detected": cls[bright] = 3; cls[dark] = 2; cls[flood] = 1
+    if closed:
+        cls[valid] = 253                               # uncalibrated detector assesses nothing; never marks clear
+    else:
+        cls[valid & ~floor] = 253; cls[floor] = 0
+        if status == "change_detected": cls[bright] = 3; cls[dark] = 2; cls[flood] = 1
     cls[np.isfinite(mask) & (mask != 0) & np.isfinite(hand)] = 254
 
     _, prof = rd(Path(a.proc_dir) / f"s1_{a.post}_VV_{R}m.tif")
@@ -77,8 +102,12 @@ def main():
                "area_km2": {n: float((cls == c).sum() * pk) for n, c in
                             (("flood_water", 1), ("surface_dark", 2), ("surface_bright", 3))}}
     summary.update(calibration_flags(cal if isinstance(cal, dict) else {}, gate_thr, summary["floor_km2"]))   # Step 11: honest flag + MDA
+    summary.update({"calibration_valid": bool(decision["valid"]), "calibration_reason": decision["reason"],
+                    "calibration_state": decision["status"],
+                    "allow_uncalibrated": bool(a.allow_uncalibrated)})
     Path("outputs/diagnostics").mkdir(parents=True, exist_ok=True)
-    Path(f"outputs/diagnostics/detect_{a.track_id}.json").write_text(json.dumps(summary, indent=2)); print(json.dumps(summary, indent=2))
+    atomic_write_json(Path(f"outputs/diagnostics/detect_{a.track_id}.json"), summary)
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

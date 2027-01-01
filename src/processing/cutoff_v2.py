@@ -35,6 +35,30 @@ def snap(xy, kd, n, radius):
     d, i = kd.query(xy, distance_upper_bound=radius)
     return np.where(np.isfinite(d) & (i < n), i, -1), d
 
+
+def route_observation(frac):
+    """Qualifier for how much of a settlement's pre-flood hospital route the detector observed."""
+    if frac is None: return None
+    if frac >= 0.999: return "full"
+    if frac > 0: return "partial"
+    return "none"
+
+
+def bridge_policy_effect(rows):
+    """Whether the bridge fail/survive axis changes any access count in the sensitivity scenarios."""
+    by = {}
+    for r in rows:
+        by.setdefault((r["thr"], r["morph"]), {})[r["bridges"]] = r
+    differing, keys = [], set()
+    for (thr, morph), pols in sorted(by.items()):
+        if "fail" not in pols or "survive" not in pols: continue
+        fields = [k for k in pols["fail"] if k not in ("thr", "morph", "bridges")]
+        changed = [k for k in fields if pols["fail"].get(k) != pols["survive"].get(k)]
+        if changed:
+            differing.append({"thr": thr, "morph": morph, "fields": changed})
+            keys.update(changed)
+    return {"binding": bool(differing), "differing_fields": sorted(keys), "differing_scenarios": differing}
+
 def load_network(crs):
     r = gpd.read_file(OSM / "roads.geojson").to_crs(crs)
     r = r[r.geometry.notna() & ~r.geometry.is_empty].explode(index_parts=False).reset_index(drop=True)
@@ -108,6 +132,7 @@ def main():
                              **{f"{k}_{lab}": c for k in dests for lab, c in Counter(x[0] for x in st[k]).items()}})
     df = pd.DataFrame(rows).fillna(0)
     rng = {c: [int(df[c].min()), int(df[c].max())] for c in df.columns if c.endswith(("_cut_off", "_degraded"))}
+    bridge_binding = bridge_policy_effect(rows)
 
     both0 = union_mask(base); removed0 = blocked(both0, "fail"); st0 = statuses(run(removed0))   # headline scenario
     rem = set(removed0.tolist()); fl_set = set(etree.query(mask_geom(base["flood"], T), predicate="intersects").tolist())
@@ -126,23 +151,41 @@ def main():
         rec["pre_detail"] = ("off_network" if s_i[j] < 0 else "disconnected") if lab == "no_pre_flood_path" else None
         steps = walk(PRE["hospital"][0], G, nodes[s_i[j]]) if (s_i[j] >= 0 and pm is not None) else []
         rec["route_assessed_frac"] = round(float(N["W"][steps][assessed[steps]].sum() / N["W"][steps].sum()), 2) if steps else None
+        rec["route_observation"] = route_observation(rec["route_assessed_frac"])
+        # Reachable only means no detected blockage on the OSM path; unobserved route sections are not confirmed passable.
+        rec["hospital"]["route_observation"] = rec["route_observation"]
+        rec["hospital"]["reachability_confirmed"] = (lab == "reachable" and rec["route_observation"] == "full")
         brk = next((e for e in steps if e in rem), None) if lab in ("cut_off", "degraded") else None
         if brk is not None:
             blon, blat = to_lonlat(crs, mid[brk, 0], mid[brk, 1])
-            rec["first_break"] = {"lat": float(blat), "lon": float(blon), "cause": "flood" if brk in fl_set else "debris",
+            rec["first_break"] = {"lat": float(blat), "lon": float(blon),
+                                  "cause": "flood_like" if brk in fl_set else "other_surface_change",
+                                  "legacy_cause": "flood" if brk in fl_set else "debris",
                                   "bridge": bool(N["bridge"][brk])}
         else: rec["first_break"] = None
         recs.append(rec)
     cnt = {k: Counter(x[0] for x in st0[k]) for k in dests}
+    reach_recs = [r_ for r_ in recs if r_["hospital"]["status"] == "reachable"]
+    r_full = sum(1 for r_ in reach_recs if r_["route_observation"] == "full")
+    r_partial = sum(1 for r_ in reach_recs if r_["route_observation"] == "partial")
+    r_none = sum(1 for r_ in reach_recs if r_["route_observation"] == "none")
     mf = OSM / "manifest.json"
     result = {"metadata": {"class_raster": a.cls, "osm_snapshot": json.loads(mf.read_text()).get("snapshot") if mf.exists() else None,
                            "snap_radius_m": SNAP_M, "segment_m": SEG_M,
                            "degraded_rule": f">= {DEGRADED_RATIO:g}x and >= {DEGRADED_ABS_M / 1000:g} km longer",
                            "headline_scenario": "base threshold, mask +-0 px, exposed bridges fail",
                            "scenario_axes": "threshold low/base/high x mask -1/0/+1 px x bridges fail/survive",
+                           "bridge_policy_binding": bridge_binding["binding"],
+                           "route_observation_rule": "full = all pre-flood route segments assessed by the detector; partial = some; none = none",
+                           "cause_values": {"flood_like": "segment intersects water-like backscatter-change class",
+                                            "other_surface_change": "segment intersects dark/bright surface-change class only (not confirmed debris)"},
                            "limitations": ["Only valley-floor change is detected: blockages on hillside roads are not seen (route_assessed_frac).",
+                                           "Reachable means a path remains in the OSM network after removing segments that intersect the detected mask; route_observation partial/none means unobserved route sections are not confirmed reachable.",
+                                           "First-break cause is flood_like or other_surface_change, not confirmed debris or confirmed flooding.",
                                            "OSM motorable ways at the snapshot date; missing roads show as no_pre_flood_path; distances are ground lengths, not travel times.",
-                                           "Bridges are exposed, not known to have failed.",
+                                           "Bridges are exposed, not known to have failed; the bridge fail/survive axis is " +
+                                           ("binding in at least one scenario." if bridge_binding["binding"] else
+                                            "non-binding in every scenario, so it contributes no width to the range."),
                                            "EMSR927 contains no cut-off ground truth; the scenario range is the uncertainty we can quantify."]},
               "summary": {"total_settlements": len(recs), "hospitals_total": len(hos), "hospitals_snapped": int((h_i >= 0).sum()),
                           "hospital_nodes": len(dests["hospital"]),
@@ -151,8 +194,14 @@ def main():
                           "cut_off": cnt["hospital"]["cut_off"], "cut_off_no_path": cnt["hospital"]["cut_off"],
                           "cut_off_detour_only": cnt["hospital"]["degraded"],      # legacy keys, new meanings
                           "reachable_pre": sum(1 for r_ in st0["hospital"] if r_[2] is not None),
+                          "hospital_reachable_route_full": r_full,
+                          "hospital_reachable_route_partial": r_partial,
+                          "hospital_reachable_route_unobserved": r_none,
+                          "hospital_reachable_confirmed": r_full,
+                          "hospital_reachable_unconfirmed": r_partial + r_none,
+                          "bridge_policy_binding": bridge_binding["binding"],
                           "network_largest_component": round(big, 3)},
-              "sensitivity": {"scenarios": rows, "range": rng}, "settlements": recs}
+              "sensitivity": {"scenarios": rows, "range": rng, "bridge_policy_binding": bridge_binding}, "settlements": recs}
     Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(result, indent=2))
     print(json.dumps({"summary": result["summary"], "range": rng}, indent=2))
 

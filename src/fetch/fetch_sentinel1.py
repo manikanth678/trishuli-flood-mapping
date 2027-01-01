@@ -26,6 +26,10 @@ sys.path.insert(
 )
 import json
 from src.config import S1_DIR
+from src.safety import redact_secrets
+
+PRODUCT_TYPE = "IW_GRDH_1S"
+MAX_SCENE_BYTES = 4 * 1024 ** 3          # a Sentinel-1 GRD zip is ~1 GB; bound streaming downloads
 
 # --- Scene list: from the selection (src/fetch/select_s1.py) -----------------
 SPLITS = ["pre", "placebo", "pre3", "pre4"]          # nearest pre-event date first
@@ -134,22 +138,31 @@ def download(product_id: str, name: str, token: str, out_dir: Path) -> Path:
                 r.raise_for_status()
                 resumed = have > 0 and r.status_code == 206
                 start = have if resumed else 0
-                total = int(r.headers.get("content-length", 0)) + start
+                declared = r.headers.get("content-length", "")
+                total = (int(declared) if declared.isdigit() else 0) + start
+                if total > MAX_SCENE_BYTES:
+                    raise ValueError(f"scene exceeds size limit ({total} > {MAX_SCENE_BYTES} bytes)")
                 done = start
                 with open(part, "ab" if resumed else "wb") as f:
                     for chunk in r.iter_content(chunk_size=1 << 20):
-                        f.write(chunk)
+                        if not chunk:
+                            continue
                         done += len(chunk)
+                        if done > MAX_SCENE_BYTES:
+                            raise ValueError(f"scene exceeds size limit ({MAX_SCENE_BYTES} bytes)")
+                        f.write(chunk)
                         if total:
                             print(f"\r   {done/total*100:5.1f}%  {done/1e6:.0f}/{total/1e6:.0f} MB",
                                   end="", flush=True)
+                    f.flush()
+                    os.fsync(f.fileno())
             print()
             if total and done < total:
                 raise IOError(f"short download {done} of {total}")
             part.replace(dest)
             return dest
-        except (requests.RequestException, OSError) as e:
-            print(f"\n   attempt {attempt} failed: {e}")
+        except (requests.RequestException, OSError, ValueError) as e:
+            print("\n   attempt %d failed: %s" % (attempt, redact_secrets(str(e))))
             resp = getattr(e, "response", None)
             if resp is not None and resp.status_code == 416 and part.exists():
                 print("   server rejected resume; restarting this file from zero")
@@ -190,7 +203,8 @@ def main():
         try:
             download(s["id"], s["name"], token, sub)
         except requests.HTTPError as e:
-            raise SystemExit(f"download failed: {e}\nbody: {getattr(e.response, 'text', '')[:300]}")
+            body = getattr(e.response, "text", "")[:300]
+            raise SystemExit("download failed: " + redact_secrets(f"{e}\nbody: {body}"))
 
 
 if __name__ == "__main__":

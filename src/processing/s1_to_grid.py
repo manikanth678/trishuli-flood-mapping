@@ -1,8 +1,9 @@
-import argparse
+import argparse, sys
 from pathlib import Path
 import numpy as np, rasterio
 from rasterio.warp import reproject, Resampling
 from src.processing.grid import make_grids
+from src.processing import snap_cache as SC
 
 ND = -9999.0
 TC, OUT = Path("data/interim/s1_tc"), Path("data/processed")
@@ -51,19 +52,41 @@ def grid_dem(bbox, epsg, dem_path="data/raw/dem/dem_glo30_wgs84.tif", resolution
         write(Path(out) / f"dem_{res}m.tif", dem, t, epsg)
     return g
 
+def split_sources(tc_root: Path, split: str, expected_run_params: dict) -> list[Path]:
+    """Resolve validated .dim outputs for one split, with a warned legacy fallback only when no manifest exists."""
+    dims, warnings = SC.discover_scene_dims(tc_root, split, expected_run_params=expected_run_params)
+    for w in warnings:
+        print(f"WARNING [{split}] {w}", file=sys.stderr)
+    if not dims:
+        if warnings:
+            raise SystemExit(f"no valid SNAP cache entry for {split}: " + "; ".join(warnings))
+        raise SystemExit(f"missing processed SNAP scenes for {split}")
+    return dims
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bbox", required=True); ap.add_argument("--epsg", required=True)
-    ap.add_argument("--dem", default="data/raw/dem/dem_glo30_wgs84.tif"); ap.add_argument("--splits", default="pre,post")
+    ap.add_argument("--dem", default=str(SC.DEFAULT_DEM))
+    ap.add_argument("--graph", default=str(SC.DEFAULT_GRAPH))
+    ap.add_argument("--spacing", default="10"); ap.add_argument("--margin", type=float, default=0.05)
+    ap.add_argument("--splits", default="pre,post")
     a = ap.parse_args()
     bbox = tuple(map(float, a.bbox.split(","))); g = make_grids(bbox, a.epsg)
     OUT.mkdir(parents=True, exist_ok=True)
+    try:
+        run_params = SC.run_params(graph=Path(a.graph), dem=Path(a.dem), bbox=bbox, epsg=a.epsg,
+                                   spacing=a.spacing, margin=a.margin)
+    except FileNotFoundError as e:
+        raise SystemExit(str(e))
 
     grid_dem(bbox, a.epsg, a.dem)
 
     for split in a.splits.split(","):
+        dims = split_sources(TC, split, run_params)
         for pol in ("VV", "VH"):
-            files = sorted((TC / split).glob(f"*.data/Sigma0_{pol}.img"))
+            files = [SC.companion_dir(d) / f"Sigma0_{pol}.img" for d in dims]
+            files = [f for f in files if f.is_file() and f.stat().st_size > 0]
             if not files: raise SystemExit(f"missing Sigma0_{pol} for {split}")
             t10, W, H = g[10]
             lin = mosaic_linear(files, t10, W, H, a.epsg)

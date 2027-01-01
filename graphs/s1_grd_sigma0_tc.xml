@@ -5,7 +5,7 @@
   <node id="Orbit"><operator>Apply-Orbit-File</operator>
     <sources><sourceProduct refid="Read"/></sources>
     <parameters><orbitType>Sentinel Precise (Auto Download)</orbitType>
-      <polyDegree>3</polyDegree><continueOnFail>true</continueOnFail></parameters></node>
+      <polyDegree>3</polyDegree><continueOnFail>false</continueOnFail></parameters></node>
   <node id="Border"><operator>Remove-GRD-Border-Noise</operator>
     <sources><sourceProduct refid="Orbit"/></sources>
     <parameters><selectedPolarisations>VV,VH</selectedPolarisations></parameters></node>
